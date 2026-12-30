@@ -72,8 +72,13 @@ pub fn resolve_write_within(cwd: &Path, raw: &str) -> Result<PathBuf> {
     loop {
         match ancestor.parent() {
             Some(parent) => {
-                if let Some(name) = ancestor.file_name() {
-                    suffix.push(name.to_os_string());
+                // file_name() 对 .. 返回 None,必须按 components 取末段,
+                // 否则 nope/../../evil.txt 的 .. 会被吞掉而误判为目录内
+                match ancestor.components().next_back() {
+                    Some(Component::Normal(name)) => suffix.push(name.to_os_string()),
+                    Some(Component::ParentDir) => suffix.push("..".into()),
+                    Some(Component::CurDir) => suffix.push(".".into()),
+                    _ => {}
                 }
                 ancestor = parent;
                 if ancestor.symlink_metadata().is_ok() {
