@@ -3,10 +3,25 @@ use std::path::Path;
 /// AGENTS.md 注入标题(一次组装进入缓存前缀,此后逐字节不变)
 pub const INJECTION_HEADER: &str = "# 项目指引(AGENTS.md)";
 
+/// AGENTS.md 注入上限(防超大文件撑爆缓存前缀/上下文)
+pub const MAX_AGENTS_MD_BYTES: u64 = 64 * 1024;
+
 /// 会话启动检测项目根目录的 AGENTS.md,存在则读取(设计文档第 9 节)。
 /// 读取失败(权限等)按不存在处理,不阻断会话。
+/// 符号链接指向工作目录外时不加载(信任确认的指纹只覆盖目录内文件本身)。
 pub fn load_agents_md(cwd: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(cwd.join("AGENTS.md")).ok()?;
+    let path = cwd.join("AGENTS.md");
+    let canon = path.canonicalize().ok()?;
+    let root = cwd.canonicalize().ok()?;
+    if !canon.starts_with(&root) {
+        tracing::warn!("AGENTS.md 符号链接指向工作目录外,已跳过加载");
+        return None;
+    }
+    if std::fs::metadata(&canon).map(|m| m.len()).unwrap_or(0) > MAX_AGENTS_MD_BYTES {
+        tracing::warn!("AGENTS.md 超过 {MAX_AGENTS_MD_BYTES} 字节上限,已跳过加载");
+        return None;
+    }
+    let text = std::fs::read_to_string(&canon).ok()?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;
@@ -49,6 +64,13 @@ mod tests {
         let d = temp_dir("absent");
         assert!(load_agents_md(&d).is_none());
         fs::write(d.join("AGENTS.md"), "   \n").unwrap();
+        assert!(load_agents_md(&d).is_none());
+    }
+
+    #[test]
+    fn oversize_agents_md_is_skipped() {
+        let d = temp_dir("oversize");
+        fs::write(d.join("AGENTS.md"), "x".repeat((MAX_AGENTS_MD_BYTES + 1) as usize)).unwrap();
         assert!(load_agents_md(&d).is_none());
     }
 

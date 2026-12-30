@@ -1,4 +1,5 @@
-use super::file_read::{require_str, resolve_path};
+use super::file_read::require_str;
+use super::path_guard::{ensure_write_allowed, resolve_write_within, MAX_WRITE_BYTES};
 use super::{Tool, ToolContext};
 use crate::error::{LexError, Result};
 use serde_json::Value;
@@ -34,7 +35,16 @@ impl Tool for FileEdit {
         let raw = require_str(&input, "path")?;
         let old = require_str(&input, "old_string")?;
         let new = require_str(&input, "new_string")?;
-        let path = resolve_path(ctx, &raw);
+        if new.len() > MAX_WRITE_BYTES {
+            return Err(LexError::Tool(format!(
+                "new_string 过大({} 字节,上限 {} 字节)",
+                new.len(),
+                MAX_WRITE_BYTES
+            )));
+        }
+        // 沙盒:落点必须在工作目录内(符号链接指向目录外同样拒绝)
+        let path = resolve_write_within(&ctx.cwd, &raw)?;
+        ensure_write_allowed(&path)?;
 
         // 空 old_string = 新建/写空文件语义:唯一能"从零创建内容"的工具路径,
         // 非空文件必须走唯一命中替换,避免空 old_string 误匹配任意位置造成整体覆盖
@@ -58,6 +68,16 @@ impl Tool for FileEdit {
             return Ok(format!("已写入 {}", path.display()));
         }
 
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if meta.len() > MAX_WRITE_BYTES as u64 {
+                return Err(LexError::Tool(format!(
+                    "文件 {} 过大({} 字节),file_edit 上限 {} 字节,请用 bash 工具分段处理",
+                    path.display(),
+                    meta.len(),
+                    MAX_WRITE_BYTES
+                )));
+            }
+        }
         let content = std::fs::read_to_string(&path).map_err(|e| {
             if !path.exists() {
                 LexError::Tool(format!(
@@ -100,7 +120,9 @@ mod tests {
     use std::path::PathBuf;
 
     fn ctx() -> ToolContext {
-        ToolContext { cwd: PathBuf::from(std::env::temp_dir().join("lex-fileedit-test")), shell: None, todos: Default::default(), spawner: None }
+        let cwd = std::env::temp_dir().join("lex-fileedit-test");
+        std::fs::create_dir_all(&cwd).unwrap();
+        ToolContext { cwd, shell: None, todos: Default::default(), spawner: None }
     }
 
     #[tokio::test]

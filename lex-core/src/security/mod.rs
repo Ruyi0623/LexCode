@@ -4,6 +4,7 @@ pub use rules::{Decision, SecurityGuard, SecurityRules};
 
 use crate::error::Result;
 use crate::message::Block;
+use crate::tools::path_guard::{is_sensitive_path, resolve_within};
 use crate::tools::{ToolContext, ToolRegistry};
 use async_trait::async_trait;
 use serde_json::Value;
@@ -84,7 +85,10 @@ pub fn describe_call(name: &str, input: &Value) -> String {
         }
         "grep_search" => {
             let p = input.get("pattern").and_then(Value::as_str).unwrap_or("<未知模式>");
-            format!("搜索内容: {p}")
+            match input.get("path").and_then(Value::as_str) {
+                Some(path) if !path.is_empty() => format!("搜索内容: {p}(路径: {path})"),
+                _ => format!("搜索内容: {p}"),
+            }
         }
         "todo_write" => "更新待办清单".to_string(),
         "spawn_subagent" => {
@@ -100,7 +104,9 @@ pub fn describe_call(name: &str, input: &Value) -> String {
 fn decision_subject(tool_name: &str, input: &Value) -> String {
     match tool_name {
         "bash_exec" => input.get("command").and_then(Value::as_str).unwrap_or("").to_string(),
-        "file_read" | "file_edit" | "file_write" => input.get("path").and_then(Value::as_str).unwrap_or("").to_string(),
+        "file_read" | "file_edit" | "file_write" | "grep_search" => {
+            input.get("path").and_then(Value::as_str).unwrap_or("").to_string()
+        }
         _ => String::new(),
     }
 }
@@ -118,9 +124,60 @@ fn builtin_write_path_block(guard: &SecurityGuard, tool_name: &str, input: &Valu
         .and_then(|p| guard.forbidden_write_path(p))
 }
 
+/// 文件类工具调用的路径风险:敏感文件或指向工作目录外时,
+/// 即使工具只读/命中用户 auto 规则,也必须先经用户确认(审查 P0:
+/// 此前敏感文件 Auto 放行,内容直接作为 ToolResult 发给模型)。
+/// 返回 Some(警告文案) 表示强制 Confirm。
+fn path_risk_warning(tool_name: &str, input: &Value, cwd: &Path) -> Option<String> {
+    if !matches!(tool_name, "file_read" | "file_edit" | "file_write" | "grep_search") {
+        return None;
+    }
+    let raw = input.get("path").and_then(Value::as_str)?;
+    if raw.is_empty() {
+        return None;
+    }
+    let raw_path = Path::new(raw);
+    match resolve_within(cwd, raw) {
+        Ok(canon) => {
+            if is_sensitive_path(&canon) || is_sensitive_path(raw_path) {
+                Some(format!(
+                    "⚠️ 敏感文件:{raw} 命中敏感命名(.env/私钥/凭证类),其内容将发送给模型 Provider,请确认确有必要"
+                ))
+            } else {
+                None
+            }
+        }
+        Err(_) => {
+            // 解析失败分两种:目标存在但 canonical 落在目录外(符号链接越界),
+            // 或词法上就是绝对路径/含 .. 的越界尝试——这类先让用户看见;
+            // 目录内普通的不存在文件不打扰用户,交给工具报错回填模型。
+            // 写入类目标可尚不存在,只看敏感命名。
+            let joined = if raw_path.is_absolute() {
+                raw_path.to_path_buf()
+            } else {
+                cwd.join(raw_path)
+            };
+            let escape_attempt = joined.symlink_metadata().is_ok()
+                || raw_path.is_absolute()
+                || raw_path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir));
+            if matches!(tool_name, "file_read" | "grep_search") && escape_attempt {
+                Some(format!(
+                    "⚠️ 路径 {raw} 指向工作目录之外,沙盒将拒绝执行;请确认模型为何请求该路径"
+                ))
+            } else if is_sensitive_path(raw_path) {
+                Some(format!("⚠️ 敏感文件:{raw} 命中敏感命名,请确认确有必要"))
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// 敏感文件读取记录:file_read / file_edit 都会触碰文件内容。
 fn note_read(guard: &SecurityGuard, tool_name: &str, input: &Value) {
-    if matches!(tool_name, "file_read" | "file_edit") {
+    if matches!(tool_name, "file_read" | "file_edit" | "grep_search") {
         if let Some(p) = input.get("path").and_then(Value::as_str) {
             guard.note_file_read(p);
         }
@@ -158,7 +215,14 @@ pub async fn execute_tool_call(
             is_error: true,
         };
     }
-    match guard.decide(&subject, tool.read_only()) {
+    let risk_warning = path_risk_warning(tool_name, &input, &ctx.cwd);
+    let decision = match guard.decide(&subject, tool.read_only()) {
+        // Forbidden 硬拦截优先;其余裁决若带路径风险,一律升级为 Confirm
+        d @ Decision::Forbidden { .. } => d,
+        _ if risk_warning.is_some() => Decision::Confirm,
+        d => d,
+    };
+    match decision {
         Decision::Forbidden { reason } => {
             tracing::warn!(tool_name, %reason, "工具调用被 Forbidden 规则硬性拦截");
             return Block::ToolResult {
@@ -169,9 +233,13 @@ pub async fn execute_tool_call(
         }
         Decision::Auto => {}
         Decision::Confirm => {
+            let summary = match &risk_warning {
+                Some(w) => format!("{w}\n{}", describe_call(tool_name, &input)),
+                None => describe_call(tool_name, &input),
+            };
             let action = PendingAction {
                 tool_name: tool_name.to_string(),
-                summary: describe_call(tool_name, &input),
+                summary,
                 detail: detail_of(tool_name, &input, &ctx.cwd),
             };
             match handler.confirm(&action).await {
@@ -335,6 +403,45 @@ mod tests {
             Block::ToolResult { content, is_error, .. } => {
                 assert!(!is_error);
                 assert_eq!(content, "只读结果");
+            }
+            o => panic!("{o:?}"),
+        }
+    }
+
+    /// 敏感文件读取不得 Auto 放行:handler 拒绝时不得执行
+    #[tokio::test]
+    async fn sensitive_file_read_requires_confirm() {
+        let dir = std::env::temp_dir().join("lex-sec-sensitive-read");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".env"), "SECRET=1").unwrap();
+        let mut reg = ToolRegistry::new();
+        reg.register(Box::new(crate::tools::file_read::FileRead));
+        let ctx = ToolContext { cwd: dir.clone(), shell: None, todos: Default::default(), spawner: None };
+        let block = execute_tool_call(&reg, &Never, &ctx, &guard(), "ts1", "file_read", json!({"path": ".env"})).await;
+        match block {
+            Block::ToolResult { content, is_error, .. } => {
+                assert!(is_error, "拒绝确认后不得读取: {content}");
+                assert!(!content.contains("SECRET=1"));
+            }
+            o => panic!("{o:?}"),
+        }
+        // 用户确认后可读(沙盒内、显式授权)
+        let block = execute_tool_call(&reg, &Always, &ctx, &guard(), "ts2", "file_read", json!({"path": ".env"})).await;
+        match block {
+            Block::ToolResult { content, is_error, .. } => {
+                assert!(!is_error, "实际: {content}");
+                assert!(content.contains("SECRET=1"));
+            }
+            o => panic!("{o:?}"),
+        }
+        // 普通文件仍 Auto,不打扰用户
+        std::fs::write(dir.join("ok.txt"), "fine").unwrap();
+        let block = execute_tool_call(&reg, &Never, &ctx, &guard(), "ts3", "file_read", json!({"path": "ok.txt"})).await;
+        match block {
+            Block::ToolResult { content, is_error, .. } => {
+                assert!(!is_error, "普通只读应 Auto: {content}");
+                assert_eq!(content, "fine");
             }
             o => panic!("{o:?}"),
         }

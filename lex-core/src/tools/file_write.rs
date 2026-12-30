@@ -1,5 +1,6 @@
 use super::file_edit::align_line_endings;
-use super::file_read::{require_str, resolve_path};
+use super::file_read::require_str;
+use super::path_guard::{ensure_write_allowed, resolve_write_within, MAX_WRITE_BYTES};
 use super::{Tool, ToolContext};
 use crate::error::{LexError, Result};
 use serde_json::Value;
@@ -25,7 +26,16 @@ impl Tool for FileWrite {
     async fn execute(&self, input: Value, ctx: &ToolContext) -> Result<String> {
         let raw = require_str(&input, "path")?;
         let content = require_str(&input, "content")?;
-        let path = resolve_path(ctx, &raw);
+        if content.len() > MAX_WRITE_BYTES {
+            return Err(LexError::Tool(format!(
+                "写入内容过大({} 字节,上限 {} 字节)",
+                content.len(),
+                MAX_WRITE_BYTES
+            )));
+        }
+        // 沙盒:落点必须在工作目录内(符号链接指向目录外同样拒绝)
+        let path = resolve_write_within(&ctx.cwd, &raw)?;
+        ensure_write_allowed(&path)?;
 
         // 覆盖已有 CRLF 文件且新内容未带 \r\n 时对齐行尾,与 file_edit 的保留原行尾约定一致
         let existed = path.is_file();
@@ -61,7 +71,9 @@ mod tests {
     use std::path::PathBuf;
 
     fn ctx() -> ToolContext {
-        ToolContext { cwd: PathBuf::from(std::env::temp_dir().join("lex-filewrite-test")), shell: None, todos: Default::default(), spawner: None }
+        let cwd = std::env::temp_dir().join("lex-filewrite-test");
+        std::fs::create_dir_all(&cwd).unwrap();
+        ToolContext { cwd, shell: None, todos: Default::default(), spawner: None }
     }
 
     #[tokio::test]

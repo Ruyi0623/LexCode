@@ -6,7 +6,9 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use lex_core::agent::{AgentLoop, ToolResultHook};
 use lex_core::config::{resolve_api_key, Config};
-use lex_core::prompt::{load_system_prompt, render_template, resolve_system_prompt_path};
+use lex_core::prompt::{
+    load_system_prompt, render_template, resolve_system_prompt_path, EMBEDDED_SYSTEM_PROMPT,
+};
 use lex_core::context::agents_md::{assemble_system_prompt, load_agents_md};
 use lex_core::provider::cache::{CacheStrategy, ImplicitPrefixCacheStrategy};
 use lex_core::provider::anthropic::AnthropicProvider;
@@ -75,9 +77,14 @@ fn os_name() -> &'static str {
 }
 
 fn build_system_prompt(cfg: &Config, cwd: &Path) -> Result<String> {
-    let path = resolve_system_prompt_path(cwd, cfg.system_prompt_path.as_deref())
-        .context("找不到系统提示词文件(assets/coding-agent-system-prompt.md),可用配置 system_prompt_path 指定")?;
-    let template = load_system_prompt(&path)?;
+    // 配置显式指定了路径却找不到 → 报错(不静默回落);未指定且无外部文件 → 内嵌提示词
+    let template = match resolve_system_prompt_path(cwd, cfg.system_prompt_path.as_deref()) {
+        Some(path) => load_system_prompt(&path)?,
+        None if cfg.system_prompt_path.is_some() => {
+            anyhow::bail!("找不到配置 system_prompt_path 指定的系统提示词文件")
+        }
+        None => EMBEDDED_SYSTEM_PROMPT.to_string(),
+    };
     let mut vars: BTreeMap<&str, String> = BTreeMap::new();
     vars.insert("CWD", cwd.display().to_string());
     vars.insert("OS", os_name().to_string());
@@ -255,6 +262,38 @@ impl std::io::Write for TuiFileWriterGuard {
     }
 }
 
+/// 不可信目录信任确认:目录内 lex-code.toml / AGENTS.md / 系统提示词文件
+/// 首次出现或内容变更时,必须经用户显式确认才加载(防克隆恶意仓库直接运行
+/// 把 API Key 发往攻击者 base_url、或被 AGENTS.md 提示注入)。
+/// 非交互环境默认拒绝;脚本/CI 可设 LEX_TRUST_WORKSPACE=1 显式声明信任。
+fn ensure_workspace_trusted(cwd: &Path) -> Result<()> {
+    let assessment = lex_core::trust::assess(cwd);
+    if !assessment.needs_confirmation {
+        return Ok(());
+    }
+    eprintln!("\n⚠️  首次在此目录运行,或目录内配置文件已变更,需要确认信任:");
+    eprintln!("   目录: {}", display_path(cwd));
+    for reason in &assessment.reasons {
+        eprintln!("   - {reason}");
+    }
+    if !interactive_tty() {
+        anyhow::bail!(
+            "目录尚未信任且当前为非交互环境,已拒绝加载目录内配置。\
+             请先在交互终端运行一次完成信任确认,或确认无误后设置环境变量 LEX_TRUST_WORKSPACE=1"
+        );
+    }
+    eprint!("信任此目录并继续?[y/N] ");
+    use std::io::Write;
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).context("读取信任确认输入失败")?;
+    if !matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        anyhow::bail!("未信任此目录,已退出(未加载目录内配置,未发送任何请求)");
+    }
+    lex_core::trust::record_trust(cwd).context("记录目录信任状态失败")?;
+    Ok(())
+}
+
 async fn run() -> Result<()> {
     let cli = Cli::parse();
     // 日志级别:LEX_LOG > RUST_LOG > 默认 warn
@@ -290,6 +329,7 @@ async fn run() -> Result<()> {
     }
 
     let cwd = std::fs::canonicalize(&cli.cwd).context("工作目录不存在")?;
+    ensure_workspace_trusted(&cwd)?;
     let cfg = Config::load(&cwd)?;
     let input = std::sync::Arc::new(confirm::CliInput::new());
     let handler: std::sync::Arc<dyn lex_core::security::PermissionHandler> = input.clone();

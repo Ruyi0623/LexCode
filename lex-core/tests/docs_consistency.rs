@@ -18,6 +18,15 @@ fn repo_root_file(name: &str) -> PathBuf {
 fn agents_md_and_claude_md_are_byte_identical() {
     let agents = repo_root_file("AGENTS.md");
     let claude = repo_root_file("CLAUDE.md");
+    // 两份文件均被 .gitignore 忽略、不入库:全新克隆里都不存在,此时跳过,
+    // 保证外部贡献者 `cargo test --workspace` 可直接通过。
+    // 只存在一份则视为漂移风险,仍然失败提醒同步。
+    match (agents.is_file(), claude.is_file()) {
+        (false, false) => return,
+        (true, false) => panic!("只有 AGENTS.md 而无 CLAUDE.md:请把内容同步到两份,或同时删除"),
+        (false, true) => panic!("只有 CLAUDE.md 而无 AGENTS.md:请把内容同步到两份,或同时删除"),
+        (true, true) => {}
+    }
     let a = std::fs::read(&agents).unwrap_or_else(|e| panic!("读取 {} 失败: {e}", agents.display()));
     let c = std::fs::read(&claude).unwrap_or_else(|e| panic!("读取 {} 失败: {e}", claude.display()));
     assert_eq!(

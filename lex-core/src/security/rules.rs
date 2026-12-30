@@ -23,9 +23,37 @@ fn default_forbidden() -> Vec<(&'static str, String)> {
         ),
         (
             "rm -rf 高危目标(/、~、*)",
-            // 递归(r)+强制(f)任意顺序、可大小写混合;目标为 / 、~ 或 *
-            r#"\brm\s+-[a-zA-Z]*(?:[rR][a-zA-Z]*[fF]|[fF][a-zA-Z]*[rR])[a-zA-Z]*\s+("|')?(/|~|\*)(\s|$)"#.to_string(),
+            // 递归(r)+强制(f)任意顺序、可大小写混合;目标为 / 、~、*、$HOME(含 /*、~/ 变体)
+            r#"\brm\s+-[a-zA-Z]*(?:[rR][a-zA-Z]*[fF]|[fF][a-zA-Z]*[rR])[a-zA-Z]*\s+(--\s+)?("|')?(/|~|\*|\$HOME)(/\*|\*|/|\s|$)"#.to_string(),
         ),
+        (
+            "git push 强制 refspec(+)",
+            // git push origin +main 等价于 force push,不带 --force 字样
+            r#"\bgit\s+push\b[^|;&]*\s\+\S+"#.to_string(),
+        ),
+        (
+            "rm 分拆标志高危目标",
+            // rm -r -f / 、rm --recursive --force / 等分拆写法
+            r#"\brm\b[^|;&]*(\s-[a-zA-Z]*[rR][a-zA-Z]*\s+-[a-zA-Z]*[fF][a-zA-Z]*|\s-[a-zA-Z]*[fF][a-zA-Z]*\s+-[a-zA-Z]*[rR][a-zA-Z]*|--recursive\b[^|;&]*--force\b|--force\b[^|;&]*--recursive\b)[^|;&]*\s(--\s+)?("|')?(/|~|\*|\$HOME)(/\*|\*|/|\s|$)"#.to_string(),
+        ),
+        (
+            "find 根目录 -delete",
+            r#"\bfind\s+(/|~|\$HOME)(\s|/)[^|;&]*-delete\b"#.to_string(),
+        ),
+        (
+            "格式化/裸设备写入",
+            r#"\b(mkfs(\.\w+)?\b|dd\b[^|;&]*\bof=/dev/)"#.to_string(),
+        ),
+    ]
+}
+
+/// 内置 Confirm 默认规则:高破坏性但可能有正当用途的命令,强制用户确认
+/// (用户 auto 规则不能绕过——Confirm 检查在 Auto 之前)。
+fn default_confirm() -> Vec<String> {
+    vec![
+        r#"\bfind\b[^|;&]*-delete\b"#.to_string(),
+        r#"(?i)\bRemove-Item\b[^|;&]*-Recurse\b"#.to_string(),
+        r#"(?i)\b(del|erase|rd|rmdir)\b[^|;&]*/s\b"#.to_string(),
     ]
 }
 
@@ -33,9 +61,11 @@ fn default_forbidden() -> Vec<(&'static str, String)> {
 fn default_sensitive() -> Vec<String> {
     vec![
         r#"(^|[/\\])\.env($|\.)"#.to_string(),
-        r#"\.(pem|p12|jks|keystore|key)$"#.to_string(),
+        r#"\.(pem|p12|pfx|jks|keystore|key|kdbx|ppk)$"#.to_string(),
         r#"(^|[/\\])id_(rsa|ed25519|ecdsa|dsa)"#.to_string(),
         r#"(^|[/\\])credentials($|\.)"#.to_string(),
+        r#"(^|[/\\])(\.npmrc|\.netrc|\.pypirc)$"#.to_string(),
+        r#"(^|[/\\])(\.ssh|\.aws|\.gnupg)([/\\]|$)"#.to_string(),
     ]
 }
 
@@ -96,10 +126,12 @@ impl SecurityRules {
             .map(|(name, src)| Regex::new(&src).map(|r| (name, r)))
             .collect::<std::result::Result<_, _>>()
             .map_err(|e| LexError::Config(format!("内置写入路径保护正则错误: {e}")))?;
+        let mut confirm = compile(&default_confirm(), "内置 Confirm 规则")?;
+        confirm.extend(compile(&cfg.confirm, "security.confirm")?);
         Ok(SecurityRules {
             forbidden,
             forbidden_write_paths,
-            confirm: compile(&cfg.confirm, "security.confirm")?,
+            confirm,
             auto: compile(&cfg.auto, "security.auto")?,
             sensitive,
             network: Some(
@@ -144,7 +176,12 @@ impl SecurityRules {
         if self.confirm.iter().any(|re| re.is_match(subject)) {
             return Decision::Confirm;
         }
-        if self.auto.iter().any(|re| re.is_match(subject)) {
+        // 用户 auto 规则只放行「单条命令」:含命令链/管道/替换的 subject
+        // 不走 auto,防 `cargo fmt; env` 这类借已放行前缀搭车执行任意命令
+        let chained = subject.contains([';', '|', '\n', '`'])
+            || subject.contains("&&")
+            || subject.contains("$(");
+        if !chained && self.auto.iter().any(|re| re.is_match(subject)) {
             return Decision::Auto;
         }
         if read_only {
@@ -340,7 +377,7 @@ mod tests {
     #[test]
     fn rule_counts_reflect_builtins_and_user_config() {
         let defaults = SecurityRules::defaults();
-        assert_eq!(defaults.rule_counts(), (3, 0, 0)); // 内置 Forbidden 三条,无用户规则
+        assert_eq!(defaults.rule_counts(), (7, 3, 0)); // 内置 Forbidden 七条 + Confirm 三条,无用户规则
 
         let cfg = SecurityConfig {
             forbidden: vec![r"dangerous".into()],
@@ -348,7 +385,7 @@ mod tests {
             auto: vec![r"^cargo check".into()],
         };
         let custom = SecurityRules::build(&cfg).unwrap();
-        assert_eq!(custom.rule_counts(), (4, 1, 1)); // 内置 3 + 用户 1
+        assert_eq!(custom.rule_counts(), (8, 4, 1)); // 内置 + 用户各追加
     }
 
     /// 内置写入路径黑名单:.git 内部(大小写不敏感)与 lex-code.toml,
@@ -395,5 +432,65 @@ mod tests {
         let rules = SecurityRules::build(&cfg).unwrap();
         assert!(rules.forbidden_write_path(".git/config").is_some());
         assert!(rules.forbidden_write_path("lex-code.toml").is_some());
+    }
+
+    #[test]
+    fn forbidden_covers_common_bypasses() {
+        let rules = SecurityRules::defaults();
+        for cmd in [
+            "git push origin +main",
+            "rm -r -f /",
+            "rm -f -r ~",
+            "rm --recursive --force /",
+            "rm -rf -- /",
+            "rm -rf /*",
+            "find / -delete",
+            "find ~ -name x -delete",
+            "mkfs.ext4 /dev/sda1",
+            "dd if=/dev/zero of=/dev/sda",
+        ] {
+            assert!(
+                matches!(rules.decide(cmd, false, false), Decision::Forbidden { .. }),
+                "应拦截: {cmd}"
+            );
+        }
+        for cmd in ["rm -rf target", "git push origin main", "find . -name '*.rs'", "cargo test"] {
+            assert!(
+                !matches!(rules.decide(cmd, false, false), Decision::Forbidden { .. }),
+                "误伤: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn destructive_commands_require_confirm_even_with_user_auto() {
+        let cfg = SecurityConfig {
+            forbidden: vec![],
+            confirm: vec![],
+            auto: vec![r".*".into()],
+        };
+        let rules = SecurityRules::build(&cfg).unwrap();
+        for cmd in [
+            "find . -name '*.tmp' -delete",
+            "Remove-Item -Recurse -Force build",
+            "del /s /q build",
+            "rd /s /q build",
+        ] {
+            assert_eq!(rules.decide(cmd, false, false), Decision::Confirm, "应确认: {cmd}");
+        }
+    }
+
+    #[test]
+    fn user_auto_rule_does_not_cover_chained_commands() {
+        let cfg = SecurityConfig {
+            forbidden: vec![],
+            confirm: vec![],
+            auto: vec![r"^cargo fmt".into()],
+        };
+        let rules = SecurityRules::build(&cfg).unwrap();
+        assert_eq!(rules.decide("cargo fmt", false, false), Decision::Auto);
+        for cmd in ["cargo fmt; env", "cargo fmt && env", "cargo fmt | tee x", "cargo fmt $(env)"] {
+            assert_eq!(rules.decide(cmd, false, false), Decision::Confirm, "搭车命令应确认: {cmd}");
+        }
     }
 }

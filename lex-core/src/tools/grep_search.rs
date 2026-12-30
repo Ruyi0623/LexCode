@@ -1,15 +1,18 @@
 use crate::error::{LexError, Result};
+use crate::tools::path_guard::{is_sensitive_path, resolve_within, MAX_READ_BYTES};
 use crate::tools::ToolContext;
 use async_trait::async_trait;
 use regex::Regex;
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// 内置内容搜索:ignore 遍历(尊重 .gitignore)+ regex 行匹配,跨平台一致。
 /// 只读、可并发;不调用外部 grep。
 pub struct GrepSearch;
 
 const MAX_MATCH_LINES: usize = 200;
+/// 单行展示上限(防 minified 文件一行撑爆上下文)
+const MAX_LINE_CHARS: usize = 500;
 
 fn require_str<'a>(input: &'a Value, key: &str) -> std::result::Result<&'a str, LexError> {
     input
@@ -19,16 +22,9 @@ fn require_str<'a>(input: &'a Value, key: &str) -> std::result::Result<&'a str, 
         .ok_or_else(|| LexError::Tool(format!("grep_search 缺少必填参数 \"{key}\"(字符串)")))
 }
 
-fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
-    let p = Path::new(raw);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        cwd.join(p)
-    }
-}
-
-fn search_sync(root: &Path, pattern: &str) -> Result<String> {
+/// `explicit_file`:用户(经确认)显式指定单个文件为搜索根时为 true,
+/// 此时即使该文件是敏感命名也允许搜;目录遍历则一律跳过敏感文件。
+fn search_sync(root: &Path, pattern: &str, explicit_file: bool) -> Result<String> {
     let re = Regex::new(pattern)
         .map_err(|e| LexError::Tool(format!("正则表达式无效: {e}")))?;
 
@@ -46,7 +42,16 @@ fn search_sync(root: &Path, pattern: &str) -> Result<String> {
             continue;
         }
         let path = entry.path();
-        // 二进制/超大文件防御:非 UTF-8 文件直接跳过(read_to_string 失败视为跳过而非错误)
+        // 敏感文件(.env/私钥等)不参与目录遍历,避免内容经搜索结果发给模型;
+        // 显式指定单文件且已过用户确认时例外
+        if !explicit_file && is_sensitive_path(path) {
+            continue;
+        }
+        // 超大文件跳过;非 UTF-8 文件直接跳过(read_to_string 失败视为跳过而非错误)
+        match std::fs::metadata(path) {
+            Ok(m) if m.len() <= MAX_READ_BYTES => {}
+            _ => continue,
+        }
         let Ok(text) = std::fs::read_to_string(path) else { continue };
 
         for (idx, line) in text.lines().enumerate() {
@@ -56,7 +61,8 @@ fn search_sync(root: &Path, pattern: &str) -> Result<String> {
                     truncated = true;
                     break;
                 }
-                out.push(format!("{}:{}: {}", path.display(), idx + 1, line.trim_end()));
+                let shown: String = line.trim_end().chars().take(MAX_LINE_CHARS).collect();
+                out.push(format!("{}:{}: {}", path.display(), idx + 1, shown));
             }
         }
         if truncated {
@@ -96,17 +102,18 @@ impl crate::tools::Tool for GrepSearch {
     }
     async fn execute(&self, input: Value, ctx: &ToolContext) -> Result<String> {
         let pattern = require_str(&input, "pattern")?;
-        let root = match input.get("path").and_then(Value::as_str) {
-            Some(p) if !p.is_empty() => resolve_path(&ctx.cwd, p),
-            _ => ctx.cwd.clone(),
+        // 沙盒:搜索根 canonicalize 后必须在工作目录内
+        let (root, explicit_file) = match input.get("path").and_then(Value::as_str) {
+            Some(p) if !p.is_empty() => {
+                let root = resolve_within(&ctx.cwd, p)?;
+                let explicit = root.is_file();
+                (root, explicit)
+            }
+            _ => (resolve_within(&ctx.cwd, ".")?, false),
         };
-        if !root.exists() {
-            return Err(LexError::Tool(format!("搜索路径不存在: {}", root.display())));
-        }
         // 阻塞遍历放到 spawn_blocking,避免卡住异步运行时
-        let root = root.to_path_buf();
         let pattern = pattern.to_string();
-        tokio::task::spawn_blocking(move || search_sync(&root, &pattern))
+        tokio::task::spawn_blocking(move || search_sync(&root, &pattern, explicit_file))
             .await
             .map_err(|e| LexError::Tool(format!("搜索任务失败: {e}")))?
     }
@@ -193,6 +200,26 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("不存在"), "实际: {err}");
+    }
+
+    #[tokio::test]
+    async fn sensitive_files_are_skipped_in_directory_search() {
+        let d = temp_dir("sensitive");
+        fs::write(d.join(".env"), "needle=secret\n").unwrap();
+        fs::write(d.join("ok.txt"), "needle here\n").unwrap();
+        let out = GrepSearch.execute(serde_json::json!({"pattern": "needle"}), &ctx(d)).await.unwrap();
+        assert!(out.contains("ok.txt"), "实际: {out}");
+        assert!(!out.contains("secret"), "敏感文件内容不得出现在结果: {out}");
+    }
+
+    #[tokio::test]
+    async fn path_outside_cwd_is_rejected_by_sandbox() {
+        let d = temp_dir("escape");
+        let err = GrepSearch
+            .execute(serde_json::json!({"pattern": "x", "path": ".."}), &ctx(d))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("沙盒"), "实际: {err}");
     }
 
     #[test]

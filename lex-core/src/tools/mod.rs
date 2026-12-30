@@ -3,6 +3,7 @@ pub mod file_edit;
 pub mod file_read;
 pub mod file_write;
 pub mod grep_search;
+pub mod path_guard;
 pub mod spawn_subagent;
 pub mod todo_write;
 
