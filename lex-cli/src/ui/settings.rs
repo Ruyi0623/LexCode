@@ -208,6 +208,9 @@ pub fn apply_edit(view: &mut SettingsView, module: usize, idx: usize, input: &st
             if input.is_empty() {
                 return Err("base_url 不能为空".into());
             }
+            // 与 Config::load 同一校验:热生效路径不能绕过 https 强制
+            lex_core::config::validate_base_url("base_url", &input)
+                .map_err(|e| e.to_string())?;
             if cfg.provider == "openai" {
                 cfg.openai.base_url = input;
             } else {
@@ -267,25 +270,30 @@ pub fn apply_edit(view: &mut SettingsView, module: usize, idx: usize, input: &st
 /// 注意:注释不保留(toml 库不保真注释)。
 pub fn write_back(cwd: &str, cfg: &Config) -> std::result::Result<(), String> {
     let path = std::path::Path::new(cwd).join("lex-code.toml");
-    let mut table: toml::Table = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| toml::from_str(&s).ok())
-        .unwrap_or_default();
+    // 文件存在但解析失败时报错而不是静默丢弃全部既有配置再覆盖写回
+    let mut table: toml::Table = match std::fs::read_to_string(&path) {
+        Ok(raw) => toml::from_str(&raw)
+            .map_err(|e| format!("现有 lex-code.toml 解析失败,已取消写回以免丢失配置: {e}"))?,
+        Err(_) => toml::Table::new(),
+    };
     table.insert("provider".into(), toml::Value::String(cfg.provider.clone()));
 
-    fn section<'a>(t: &'a mut toml::Table, key: &str) -> &'a mut toml::Table {
+    fn section<'a>(
+        t: &'a mut toml::Table,
+        key: &str,
+    ) -> std::result::Result<&'a mut toml::Table, String> {
         t.entry(key)
             .or_insert_with(|| toml::Value::Table(toml::Table::new()))
             .as_table_mut()
-            .expect("段落必须是表")
+            .ok_or_else(|| format!("lex-code.toml 中 [{key}] 不是表,已取消写回"))
     }
 
-    let a = section(&mut table, "anthropic");
+    let a = section(&mut table, "anthropic")?;
     a.insert("base_url".into(), toml::Value::String(cfg.anthropic.base_url.clone()));
     a.insert("model".into(), toml::Value::String(cfg.anthropic.model.clone()));
     a.insert("max_tokens".into(), toml::Value::Integer(cfg.anthropic.max_tokens as i64));
 
-    let o = section(&mut table, "openai");
+    let o = section(&mut table, "openai")?;
     o.insert("base_url".into(), toml::Value::String(cfg.openai.base_url.clone()));
     o.insert("model".into(), toml::Value::String(cfg.openai.model.clone()));
     match cfg.openai.max_tokens {
@@ -313,7 +321,7 @@ pub fn write_back(cwd: &str, cfg: &Config) -> std::result::Result<(), String> {
         }
     }
 
-    let sec = section(&mut table, "security");
+    let sec = section(&mut table, "security")?;
     sec.insert(
         "forbidden".into(),
         toml::Value::Array(cfg.security.forbidden.iter().cloned().map(toml::Value::String).collect()),
@@ -327,12 +335,15 @@ pub fn write_back(cwd: &str, cfg: &Config) -> std::result::Result<(), String> {
         toml::Value::Array(cfg.security.auto.iter().cloned().map(toml::Value::String).collect()),
     );
 
-    let ctx = section(&mut table, "context");
+    let ctx = section(&mut table, "context")?;
     ctx.insert("limit".into(), toml::Value::Integer(cfg.context.limit as i64));
     ctx.insert("enabled".into(), toml::Value::Boolean(cfg.context.enabled));
 
     let out = toml::to_string_pretty(&table).map_err(|e| format!("序列化失败: {e}"))?;
-    std::fs::write(&path, out).map_err(|e| format!("写入 {} 失败: {e}", path.display()))
+    std::fs::write(&path, out).map_err(|e| format!("写入 {} 失败: {e}", path.display()))?;
+    // 用户亲自在设置页改的配置视为已信任,避免下次启动因指纹变更再弹确认
+    let _ = lex_core::trust::record_trust(std::path::Path::new(cwd));
+    Ok(())
 }
 
 /// 日志级别优先级:LEX_LOG > RUST_LOG > warn(与 main.rs 初始化逻辑一致)

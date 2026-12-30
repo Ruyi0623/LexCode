@@ -40,7 +40,14 @@ async fn replay(body: Vec<u8>, chunk_size: usize) -> (Vec<ProviderEvent>, Vec<St
 
 #[tokio::test]
 async fn no_duplicate_events_across_chunk_sizes() {
-    let raw = std::fs::read("D:/lexcode-smoke/raw-turn.bin").expect("raw capture exists");
+    // 真实抓包不入库:缺失时跳过(全新克隆/CI 可直接跑通),本地可用
+    // LEX_SSE_CAPTURE 指定抓包路径启用本回归测试
+    let capture = std::env::var("LEX_SSE_CAPTURE")
+        .unwrap_or_else(|_| "D:/lexcode-smoke/raw-turn.bin".to_string());
+    let Ok(raw) = std::fs::read(&capture) else {
+        eprintln!("跳过:抓包文件 {capture} 不存在(设 LEX_SSE_CAPTURE 可启用)");
+        return;
+    };
     // 回归:真实 DeepSeek 抓包流(6401 字节)在不同 chunk 切分下,
     // 每个事件必须恰好出现一次(曾经因 UTF-8 尾字节处理错误导致整段缓冲被重复解析)
     for chunk_size in [64usize, 256, 1024, 4096] {

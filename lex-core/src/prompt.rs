@@ -6,6 +6,12 @@ pub const KNOWN_VARS: &[&str] = &["CWD", "OS", "PROJECT_TYPE", "TOOL_TODO"];
 
 pub const DEFAULT_ASSET_NAME: &str = "coding-agent-system-prompt.md";
 
+/// 内嵌的默认系统提示词:二进制自包含,找不到外部文件时回落到它,
+/// 不再因工作目录缺少 assets/ 而无法启动。外部文件(配置指定或目录内
+/// assets/)仍优先,便于开发期调整;目录内文件受信任确认指纹覆盖。
+pub const EMBEDDED_SYSTEM_PROMPT: &str =
+    include_str!("../../assets/coding-agent-system-prompt.md");
+
 pub fn render_template(template: &str, vars: &BTreeMap<&str, String>) -> String {
     let mut out = template.to_string();
     for key in KNOWN_VARS {

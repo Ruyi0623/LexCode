@@ -7,3 +7,16 @@ Cargo.lock.bak
 /docs/requirements/
 /docs/superpowers/
 /docs/wechat-article.html
+
+# 凭证与本地配置,切勿入库
+.env
+.env.*
+!.env.example
+lex-code.toml
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+credentials*

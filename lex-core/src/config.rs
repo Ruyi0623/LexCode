@@ -142,6 +142,10 @@ impl Config {
         if let Some(url) = env_option(&format!("{env_prefix}_OPENAI_BASE_URL")) {
             cfg.openai.base_url = url;
         }
+        // base_url scheme 校验(审查 P0):API Key 会发往该地址,只允许 https;
+        // http 仅限本机回环(本地 mock/代理开发)。两个段都校验,防 /settings 切换时带病生效。
+        validate_base_url("[anthropic]", &cfg.anthropic.base_url)?;
+        validate_base_url("[openai]", &cfg.openai.base_url)?;
         if !matches!(cfg.provider.as_str(), "anthropic" | "openai") {
             return Err(LexError::Config(format!(
                 "不支持的 provider \"{}\":可选 \"anthropic\" 或 \"openai\"(OpenAI 兼容端点)",
@@ -204,6 +208,50 @@ pub fn resolve_api_key(provider: &str) -> Result<String> {
         .ok()
         .filter(|v| !v.trim().is_empty())
         .ok_or_else(|| LexError::Config(format!("缺少 API Key:请设置环境变量 {name}(本项目不从配置文件读取凭证)")))
+}
+
+/// base_url 必须为 https;http 仅允许回环地址(localhost / 127.0.0.1 / ::1)。
+/// 空值不在此报错(由所选 provider 段的必填校验负责)。
+pub fn validate_base_url(section: &str, url: &str) -> Result<()> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Ok(());
+    }
+    let lower = url.to_ascii_lowercase();
+    let (scheme, rest) = match lower.split_once("://") {
+        Some(pair) => pair,
+        None => {
+            return Err(LexError::Config(format!(
+                "{section} base_url \"{url}\" 无效:必须以 https:// 开头(http 仅允许本机回环地址)"
+            )))
+        }
+    };
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('@')
+        .next()
+        .unwrap_or("");
+    let host_name = host
+        .strip_prefix('[')
+        .and_then(|h| h.split(']').next())
+        .unwrap_or_else(|| host.split(':').next().unwrap_or(""));
+    if host_name.is_empty() {
+        return Err(LexError::Config(format!(
+            "{section} base_url \"{url}\" 无效:缺少主机名"
+        )));
+    }
+    match scheme {
+        "https" => Ok(()),
+        "http" if matches!(host_name, "localhost" | "127.0.0.1" | "::1") => Ok(()),
+        "http" => Err(LexError::Config(format!(
+            "{section} base_url \"{url}\" 使用明文 http:API Key 将明文外发,已拒绝;请改用 https(http 仅允许 localhost/127.0.0.1/::1)"
+        ))),
+        other => Err(LexError::Config(format!(
+            "{section} base_url scheme \"{other}\" 不受支持:只允许 https(http 仅允许本机回环地址)"
+        ))),
+    }
 }
 
 fn env_option(name: &str) -> Option<String> {
@@ -366,6 +414,41 @@ mod tests {
         fs::write(d.join("lex-code.toml"), "provider = \"gemini\"\n").unwrap();
         let err = Config::load(&d).unwrap_err();
         assert!(err.to_string().contains("provider"), "实际: {err}");
+    }
+
+    #[test]
+    fn non_loopback_http_base_url_is_rejected() {
+        let d = temp_dir("http-remote");
+        fs::write(
+            d.join("lex-code.toml"),
+            "[anthropic]\nbase_url = \"http://api.example.com\"\nmodel = \"m\"\n",
+        )
+        .unwrap();
+        let err = Config::load(&d).unwrap_err();
+        assert!(err.to_string().contains("https"), "实际: {err}");
+
+        // 无 scheme 同样拒绝
+        let d2 = temp_dir("no-scheme");
+        fs::write(
+            d2.join("lex-code.toml"),
+            "[anthropic]\nbase_url = \"api.example.com\"\nmodel = \"m\"\n",
+        )
+        .unwrap();
+        assert!(Config::load(&d2).is_err());
+
+        // https 与回环 http 放行
+        for (tag, url) in [
+            ("https-ok", "https://api.example.com"),
+            ("loopback-ok", "http://localhost:8080"),
+        ] {
+            let d = temp_dir(tag);
+            fs::write(
+                d.join("lex-code.toml"),
+                format!("[anthropic]\nbase_url = \"{url}\"\nmodel = \"m\"\n"),
+            )
+            .unwrap();
+            assert!(Config::load(&d).is_ok(), "{url} 应放行");
+        }
     }
 
     #[test]

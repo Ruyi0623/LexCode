@@ -163,6 +163,14 @@ API Key 环境变量:`LEX_ANTHROPIC_API_KEY` / `LEX_OPENAI_API_KEY`。
 - **Confirm**:写文件(`file_edit` / `file_write`)、执行命令;需用户确认(弹层展示命令原文或 diff)
 - **Forbidden**:硬拦截,不接受任何确认
 
+路径沙盒与目录信任(审查 P0 修复):
+
+- 文件工具(`file_read` / `grep_search` / `file_edit` / `file_write`)只能访问**工作目录内**的路径:canonicalize 后校验前缀,绝对路径、`../`、指向目录外的符号链接一律拒绝;`file_read` 单文件上限 1 MiB,`grep_search` 目录遍历跳过敏感文件与超大文件
+- 敏感文件(`.env*`、`id_rsa*`、`*.pem`、keystore、`.ssh/` 等)即使只读也**升级为 Confirm**,确认文案会明示内容将发送给模型 Provider;用户 `auto` 规则不能绕过
+- 在新目录首次运行(或目录内 `lex-code.toml` / `AGENTS.md` / `assets/coding-agent-system-prompt.md` 内容变更后)需**信任确认**才加载这些文件,确认界面会展示 `base_url`(API Key 将发往该地址);非交互环境默认拒绝,脚本/CI 可设 `LEX_TRUST_WORKSPACE=1` 显式声明信任。信任记录存于用户配置目录 `lex-code/trusted-dirs.txt`
+- `base_url` 强制 `https://`(`http` 仅允许 localhost/127.0.0.1/::1 本地调试)
+- `bash_exec` 子进程不继承 `LEX_*_API_KEY` 等凭证环境变量
+
 内置 Forbidden 默认规则:删除 `.git` 目录、`git push --force` 变体、`rm -rf` 高危目标、敏感文件(`.env`、`*.pem`、`id_rsa*` 等)读取后同轮出现网络外发命令(启发式)。此外 `file_write` / `file_edit` 的写入路径另有内置黑名单(同样不可确认、不可移除):`.git/` 内部路径(大小写不敏感,不误伤 `.github` / `.gitignore`)与 `lex-code.toml`(产品配置只能走 `/settings` 写回);`file_read` 不受影响。内置规则用户配置**不可静默移除**;`[security]` 三段正则只能追加(正则同时作用于 bash 命令文本与文件路径,命中即生效):
 
 ```toml
